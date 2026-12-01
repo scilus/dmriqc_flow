@@ -1,5 +1,9 @@
 #!/usr/bin/env nextflow
 
+// This pipeline is written in DSL1: DSL2 is the default since Nextflow 22.04
+// and DSL1 support was removed in 22.12.
+nextflow.enable.dsl=1
+
 params.input = false
 params.fa_template = false
 params.help = false
@@ -13,8 +17,8 @@ if(params.help) {
     return
 }
 
-if( !nextflow.version.matches('21.0+') ) {
-    error "This workflow requires Nextflow version 21.0 or greater -- You are running version $nextflow.version"
+if( !nextflow.version.matches('>=21.0') || nextflow.version.matches('>=22.12') ) {
+    error "This workflow requires Nextflow >=21.0 and <22.12 (DSL1) -- You are running version $nextflow.version"
 }
 
 log.info "dMRIqc_flow"
@@ -33,13 +37,13 @@ workflow.onComplete {
     log.info "Execution duration: $workflow.duration"
 }
 
-String[] theArr = workflow.profile.split(",");
-List<String> profiles = new ArrayList<String>();
-for (String item : theArr) {
-   profiles.add(item);
-}
+// At least one QC profile is required, in any position
+// (e.g. "-profile input_qc,cbrain" or "-profile cbrain,input_qc").
+def qc_profiles = ["input_qc", "tractoflow_qc_light", "tractoflow_qc_all",
+                   "rbx_qc", "disconets_qc"]
+def profiles = workflow.profile.tokenize(",")*.trim()
 
-if (profiles.get(0) != "input_qc" && profiles.get(0) != "tractoflow_qc_light" && profiles.get(0) != "tractoflow_qc_all" && profiles.get(0) != "rbx_qc" && profiles.get(0) != "disconets_qc")
+if (!profiles.any{ it in qc_profiles })
 {
     error "Error ~ Please select a profile (-profile): input_qc, tractoflow_qc_light, tractoflow_qc_all, rbx_qc or disconets_qc."
 }
@@ -104,8 +108,8 @@ process QC_Brain_Extraction_DWI {
     export OPENBLAS_NUM_THREADS=1
 
     mkdir -p {no_bet,bet_mask}
-    mv *dwi*.nii.gz no_bet/
     mv *b0_bet_mask.nii.gz bet_mask/
+    mv *.nii.gz no_bet/
 
     dmriqc_brain_extraction.py "Brain Extraction DWI" report_dwi_bet.html\
     --no_bet no_bet/\
@@ -164,10 +168,50 @@ process QC_Brain_Extraction_T1 {
     """
 }
 
+// ---------------------------------------------------------------------------
+// Helpers to pair files of the same subject (TractoFlow layout:
+// $input/<sid>/<Step>/<file>) instead of relying on sort order.
+// ---------------------------------------------------------------------------
+// [sid, file] channel from one or several glob patterns.
+def files_by_sid = { patterns ->
+    Channel.fromPath(patterns, maxDepth:3)
+        .map{ [it.parent.parent.name, it] }
+}
+
+// Join several [sid, file] channels on sid. Subjects missing at least one
+// file are dropped with a warning (instead of shifting the pairing).
+// Returns an empty channel when the QC is disabled (no spurious warnings).
+def join_by_sid = { String qc_name, enabled, List chs ->
+    if (!enabled) return Channel.empty()
+    def joined = chs[0]
+    chs[1..-1].each{ ch -> joined = joined.join(ch, remainder: true) }
+    joined.filter{ row ->
+        if (row.contains(null)) {
+            log.warn "[$qc_name] Subject ${row[0]} skipped: missing input file(s)."
+            return false
+        }
+        return true
+    }
+}
+
+// Turn rows [sid, f1, f2, ...] into one emission of aligned lists
+// [[sids], [f1s], [f2s], ...] sorted by sid (nothing emitted if empty).
+def aligned_lists = { ch ->
+    ch.toSortedList{ a, b -> a[0] <=> b[0] }
+        .filter{ it.size() > 0 }
+        .map{ it.transpose() }
+}
+
 Channel
     .fromPath("$input/**/Denoise_DWI/*dwi_denoised.nii.gz", maxDepth:3)
+    .map{ [it.parent.parent.name, it] }
+    .into{dwi_denoised_sid_for_qc; dwi_denoised_sid_for_gibbs;
+          dwi_denoised_sid_for_eddy}
+
+dwi_denoised_sid_for_qc
+    .map{ it[1] }
     .collect(sort:true)
-    .into{dwi_denoised_for_qc_denoise; dwi_denoised_for_qc_gibbs}
+    .set{dwi_denoised_for_qc_denoise}
 
 process QC_Denoise_DWI {
     cpus params.denoise_dwi_nb_threads
@@ -236,28 +280,19 @@ process QC_Denoise_T1 {
     """
 }
 
-Channel
-    .fromPath("$input/**/Gibbs_correction/*dwi_gibbs_corrected.nii.gz",
-      maxDepth:3)
-      .collect(sort:true)
-      .set{dwi_gibbs_corrected}
+files_by_sid("$input/**/Gibbs_correction/*dwi_gibbs_corrected.nii.gz")
+    .into{dwi_gibbs_sid_for_qc; dwi_gibbs_sid_for_eddy}
 
-Channel
-    .fromPath("$input/**/Extract_DTI_Shell/*bvec*")
-      .collect(sort:true)
-      .set{bvecs_for_gibbs}
-
-Channel
-    .fromPath("$input/**/Extract_DTI_Shell/*bval*")
-      .collect(sort:true)
-      .set{bvals_for_gibbs}
+// [[sids], [dwi_before], [dwi_after]], aligned by subject.
+aligned_lists(join_by_sid("QC_Gibbs_Correction", params.run_qc_gibbs_correction,
+                          [dwi_denoised_sid_for_gibbs, dwi_gibbs_sid_for_qc]))
+    .set{gibbs_inputs}
 
 process QC_Gibbs_Correction {
     cpus params.gibbs_nb_threads
 
     input:
-      file(dwi_before) from dwi_denoised_for_qc_gibbs
-      file(dwi_after) from dwi_gibbs_corrected
+      set val(sids), file(dwi_before), file(dwi_after) from gibbs_inputs
 
     output:
       file "report_gibbs_correction.html"
@@ -265,7 +300,7 @@ process QC_Gibbs_Correction {
       file "libs"
 
     when:
-      params.run_qc_denoise_dwi && params.run_qc_gibbs_correction
+      params.run_qc_gibbs_correction
 
     script:
     """
@@ -300,40 +335,34 @@ process QC_Gibbs_Correction {
     """
 }
 
-Channel
-    .fromPath("$input/**/Denoise_DWI/*denoised.nii.gz",
-      maxDepth:3)
-      .collect(sort:true)
-      .set{dwi_before_for_eddy_topup}
+dwi_corrected_sid = files_by_sid(["$input/**/Eddy_Topup/*_corrected.nii.gz",
+                                  "$input/**/Eddy/*_corrected.nii.gz"])
+bvals_eddy_sid = files_by_sid(["$input/**/Eddy_Topup/*bval_eddy",
+                               "$input/**/Eddy/*bval_eddy"])
+bvecs_eddy_sid = files_by_sid(["$input/**/Eddy_Topup/*bvec",
+                               "$input/**/Eddy/*bvec"])
 
-Channel
-    .fromPath(["$input/**/Eddy_Topup/*bvec", "$input/**/Eddy/*bvec"])
-      .collect(sort:true)
-      .set{bvecs_for_eddy_topup}
+// DWI before Eddy: the last preprocessing step that exists for the subject
+// (Gibbs_correction, otherwise Denoise_DWI). Subjects with neither are
+// reported by join_by_sid below instead of silently skipping the whole QC.
+dwi_gibbs_sid_for_eddy
+    .mix(dwi_denoised_sid_for_eddy)
+    .groupTuple()
+    .map{ sid, files ->
+        [sid, files.find{ it.parent.name == "Gibbs_correction" } ?: files[0]] }
+    .set{dwi_before_eddy_sid}
 
-Channel
-      .fromPath(["$input/**/Eddy_Topup/*_corrected.nii.gz", "$input/**/Eddy/*_corrected.nii.gz"])
-      .collect(sort:true)
-      .set{dwi_corrected_for_eddy_topup}
-
-Channel
-      .fromPath("$input/**/Eddy_Topup/*_mask.nii.gz")
-      .collect(sort:true)
-      .set{mask_for_eddy_topup}
-
-Channel
-      .fromPath(["$input/**/Eddy_Topup/*bval_eddy", "$input/**/Eddy/*bval_eddy"])
-        .collect(sort:true)
-        .set{bvals_for_eddy_topup}
+// [[sids], [dwi_before], [dwi_after], [bvals], [bvecs]], aligned by subject.
+aligned_lists(join_by_sid("QC_Eddy_Topup", params.run_qc_eddy_topup,
+                          [dwi_before_eddy_sid, dwi_corrected_sid,
+                           bvals_eddy_sid, bvecs_eddy_sid]))
+    .set{eddy_topup_inputs}
 
 process QC_Eddy_Topup {
     cpus params.eddy_topup_nb_threads
 
     input:
-    file(dwi_before) from dwi_before_for_eddy_topup
-    file(dwi_after) from dwi_corrected_for_eddy_topup
-    file(bvals) from bvals_for_eddy_topup
-    file(bvecs) from bvecs_for_eddy_topup
+    set val(sids), file(dwi_before), file(dwi_after), file(bvals), file(bvecs) from eddy_topup_inputs
 
     output:
     file "report_eddy_topup.html"
@@ -416,7 +445,7 @@ process QC_Resample_DWI {
     mv *b0_resampled.nii.gz images/
     for i in wm csf gm
     do
-      mv *\${i}.nii.gz \${i}/
+      mv *_\${i}.nii.gz \${i}/
     done
 
     dmriqc_generic.py "Resample DWI" report_resampled_dwi.html\
@@ -535,7 +564,7 @@ process QC_DTI {
 
     for i in fa md rd ad residual evecs_v1 wm csf gm
     do
-      mv *\${i}.nii.gz \${i}/;
+      mv *_\${i}.nii.gz \${i}/;
     done
 
     dmriqc_dti.py report_dti.html\
@@ -642,7 +671,7 @@ process QC_FODF {
     mkdir -p {afd_max,afd_sum,afd_total,nufo,wm,csf,gm}
     for i in afd_max afd_sum afd_total nufo wm csf gm
     do
-      mv *\${i}.nii.gz \${i}/;
+      mv *_\${i}.nii.gz \${i}/;
     done
 
     dmriqc_fodf.py report_fodf.html\
@@ -659,7 +688,7 @@ process QC_FODF {
 
 Channel
     .fromPath("$input/**/*_Tracking/*.trk", maxDepth:3)
-    .map{["report", it.parent.parent.name, it]}
+    .map{[it.parent.parent.name, it]}
     .set{tractograms}
 
 Channel
@@ -669,13 +698,18 @@ Channel
 
 Channel
     .fromPath("$input/**/Register_T1/*t1_warped.nii.gz", maxDepth:3)
-    .map{["report", it.parent.parent.name, it]}
+    .map{[it.parent.parent.name, it]}
     .set{t1_warped_for_tracking}
 
+// One row per tractogram: [sid, trk, t1] (the T1 is repeated when a subject
+// has several tractograms). Rows are sorted by tractogram filename, i.e. the
+// order of the trks/ folder in QC_Tracking, and both lists are built from the
+// same rows so the i-th T1 always belongs to the i-th tractogram.
 tractograms
-    .combine(t1_warped_for_tracking, by:[0,1])
-    .groupTuple(sort:true)
-    .map{it -> it[2..-1]}
+    .combine(t1_warped_for_tracking, by:0)
+    .toSortedList{ a, b -> a[1].name <=> b[1].name }
+    .filter{ it.size() > 0 }
+    .map{ rows -> [rows.collect{ it[1] }, rows.collect{ it[2] }] }
     .set{tracking_t1}
 
 process QC_Tracking {
@@ -772,7 +806,7 @@ process QC_Segment_Tissues {
     mkdir -p {wm,csf,gm}
     for i in wm csf gm
     do
-      mv *\${i}.nii.gz \${i}/;
+      mv *_\${i}.nii.gz \${i}/;
     done
 
     dmriqc_tissues.py report_segment_tissues.html\
@@ -786,7 +820,7 @@ process QC_Segment_Tissues {
 Channel
     .fromPath("$input/**/PFT_Seeding_Mask/*seeding_mask.nii.gz", maxDepth:3)
     .collect(sort:true)
-    .set{seeding}
+    .set{pft_seeding}
 
 Channel
     .fromPath("$input/**/PFT_Tracking_Maps/*map_include.nii.gz", maxDepth:3)
@@ -802,7 +836,7 @@ process QC_PFT_Maps {
     cpus params.pft_maps_nb_threads
 
     input:
-    file(seeding_mask) from seeding
+    file(seeding_mask) from pft_seeding
     file(map_include) from include
     file(map_exclude) from exclude
 
@@ -823,7 +857,7 @@ process QC_PFT_Maps {
     mkdir -p {seeding_mask,map_include,map_exclude}
     for i in seeding_mask map_include map_exclude
     do
-      mv *\${i}.nii.gz \${i}/;
+      mv *_\${i}.nii.gz \${i}/;
     done
 
     dmriqc_tracking_maps.py pft report_pft_maps.html\
@@ -874,13 +908,13 @@ process QC_Local_Tracking_Mask {
 Channel
     .fromPath("$input/**/Local_Seeding_Mask/*seeding_mask.nii.gz", maxDepth:3)
     .collect(sort:true)
-    .set{seeding}
+    .set{local_seeding}
 
 process QC_Local_Seeding_Mask {
     cpus params.local_seeding_mask_nb_threads
 
     input:
-    file(seeding_mask) from seeding
+    file(seeding_mask) from local_seeding
 
     output:
     file "report_local_seeding_mask.html"
@@ -939,7 +973,7 @@ process QC_Register_T1 {
     mkdir -p {t1_warped,rgb,wm,csf,gm}
     for i in t1_warped rgb wm csf gm
     do
-      mv *\${i}.nii.gz \${i}/;
+      mv *_\${i}.nii.gz \${i}/;
     done
 
     dmriqc_registration.py report_registration.html\
@@ -1189,7 +1223,7 @@ process QC_RBx {
     do
         echo \${i}
         mkdir -p \${i}
-        mv *\${i}.png \${i}/
+        mv *__\${i}.png \${i}/
     done
     dmriqc_from_screenshot.py report_rbx.html --data ${b_names} --sym_link
     """
@@ -1343,7 +1377,7 @@ process QC_SC_Matrices {
     do
       echo \${i}
       mkdir -p \${i}
-      mv \${i}*.* \${i}/
+      mv \${i}_*.* \${i}/
     done
     dmriqc_from_screenshot.py report_sc_matrices.html --data ${sid} --stats --sym_link
     """
