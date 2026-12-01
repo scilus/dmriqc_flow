@@ -951,53 +951,71 @@ process QC_Register_T1 {
     """
 }
 
-Channel
-    .fromPath("$input/**/*bval", maxDepth:2)
-    .collect(sort:true)
-    .set{all_raw_bval}
+// ---------------------------------------------------------------------------
+// Raw inputs (QC_DWI_Protocol, QC_Raw_T1, QC_Raw_DWI)
+// Supports two layouts, matched by mutually exclusive globs:
+//   - flat (TractoFlow input): $input/<sid>/{bval,bvec,dwi.nii.gz,t1.nii.gz,...}
+//     -> files are renamed "<sid>__<name>" to avoid staging collisions.
+//   - BIDS: $input/sub-*/[ses-*/]{dwi,anat}/*
+//     -> BIDS filenames are already unique, they are kept as is.
+// ---------------------------------------------------------------------------
+def raw_flat = { pattern ->
+    Channel.fromPath("$input/*/${pattern}")
+        .map{ f -> ["${f.parent.name}__${f.name}", f] }
+}
+def raw_bids = { modality, pattern ->
+    Channel.fromPath(["$input/sub-*/${modality}/${pattern}",
+                      "$input/sub-*/ses-*/${modality}/${pattern}"])
+        .map{ f -> [f.name, f] }
+}
 
-Channel
-    .fromPath("$input/sub-*/**/*dwi.bval", maxDepth:4)
-    .collect(sort:true)
-    .set{all_bids_bval}
+raw_bval = raw_flat("*bval").mix(raw_bids("dwi", "*_dwi.bval"))
+    .map{ [it[0], it[1], "bval"] }
+raw_bvec = raw_flat("*bvec").mix(raw_bids("dwi", "*_dwi.bvec"))
+    .map{ [it[0], it[1], "bvec"] }
+raw_json = raw_flat("*dwi.json").mix(raw_bids("dwi", "*_dwi.json"))
+    .map{ [it[0], it[1], "json"] }
+raw_t1 = raw_flat("*t1.nii.gz").mix(raw_bids("anat", "*_T1w.nii.gz"))
+    .map{ [it[0], it[1], "t1"] }
+raw_dwi = raw_flat("*dwi.nii.gz").mix(raw_bids("dwi", "*_dwi.nii.gz"))
+    .map{ [it[0], it[1], "dwi"] }
 
-all_raw_bval
-  .mix(all_bids_bval)
-  .collect(sort:true)
-  .set{all_bval}
+Channel.empty()
+    .mix(params.run_qc_dwi_protocol ? raw_bval.mix(raw_bvec, raw_json) : Channel.empty())
+    .mix(params.run_raw_t1 ? raw_t1 : Channel.empty())
+    .mix(params.run_raw_dwi ? raw_dwi : Channel.empty())
+    .set{raw_for_rename}
 
-Channel
-  .fromPath("$input/sub-*/**/*dwi.json", maxDepth:4)
-  .map{it}
-  .toSortedList()
-  .set{all_bids_json}
+process Rename_Raw_Inputs {
+    cpus 1
+    publishDir {"./results_QC/$task.process"}, enabled: false
 
-Channel
-  .fromPath("$input/**/*dwi.json", maxDepth:1)
-  .map{it}
-  .toSortedList()
-  .set{all_raw_json}
+    input:
+    set val(name), file(f), val(kind) from raw_for_rename
 
-all_raw_json
-  .mix(all_bids_json)
-  .collect(sort:true)
-  .ifEmpty([])
-  .set{all_json}
+    output:
+    set val(kind), file("renamed/${name}") into raw_renamed
 
-Channel
-    .fromPath("$input/**/*bvec", maxDepth:1)
-    .collect(sort:true)
-    .set{all_raw_bvec}
+    script:
+    """
+    mkdir renamed
+    ln -s \$(readlink -f $f) renamed/${name}
+    """
+}
 
-Channel
-    .fromPath("$input/sub-*/**/*dwi.bvec", maxDepth:4)
-    .collect(sort:true)
-    .set{all_bids_bvec}
+raw_renamed.into{raw_renamed_bval; raw_renamed_bvec; raw_renamed_json;
+                 raw_renamed_t1; raw_renamed_dwi}
 
-all_raw_bvec
-  .mix(all_bids_bvec)
-  .collect(sort:true)
-  .set{all_bvec}
+raw_renamed_bval.filter{ it[0] == "bval" }.map{ it[1] }
+    .collect(sort:true).set{all_bval}
+raw_renamed_bvec.filter{ it[0] == "bvec" }.map{ it[1] }
+    .collect(sort:true).set{all_bvec}
+raw_renamed_json.filter{ it[0] == "json" }.map{ it[1] }
+    .collect(sort:true).ifEmpty([]).set{all_json}
+raw_renamed_t1.filter{ it[0] == "t1" }.map{ it[1] }
+    .collect(sort:true).set{all_t1}
+raw_renamed_dwi.filter{ it[0] == "dwi" }.map{ it[1] }
+    .collect(sort:true).set{all_dwi}
 
 
 process QC_DWI_Protocol {
@@ -1038,21 +1056,6 @@ process QC_DWI_Protocol {
     """
 }
 
-Channel
-    .fromPath("$input/**/*t1.nii.gz", maxDepth:2)
-    .collect(sort:true)
-    .set{all_raw_t1}
-
-Channel
-    .fromPath("$input/sub-*/**/*T1w.nii.gz", maxDepth:4)
-    .collect(sort:true)
-    .set{all_bids_t1}
-
-all_raw_t1
-  .mix(all_bids_t1)
-  .collect(sort:true)
-  .set{all_t1}
-
 process QC_Raw_T1 {
     cpus params.raw_t1_nb_threads
 
@@ -1083,21 +1086,6 @@ process QC_Raw_T1 {
         --nb_columns $params.raw_t1_nb_columns
     """
 }
-
-Channel
-    .fromPath("$input/**/*dwi.nii.gz", maxDepth:1)
-    .collect(sort:true)
-    .set{all_raw_dwi}
-
-Channel
-    .fromPath("$input/sub-*/**/*dwi.nii.gz", maxDepth:4)
-    .collect(sort:true)
-    .set{all_bids_dwi}
-
-all_raw_dwi
-  .mix(all_bids_dwi)
-  .collect(sort:true)
-  .set{all_dwi}
 
 process QC_Raw_DWI {
     cpus params.raw_dwi_nb_threads
